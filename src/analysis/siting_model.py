@@ -1,0 +1,120 @@
+"""
+DC fast charger siting model: evaluation helpers, baselines, models and outputs.
+
+Validation is grouped by county (StratifiedGroupKFold) so a model is never
+scored on a county it was trained on. Headline metrics are computed on the
+pooled out-of-fold predictions; per-fold values show the spread.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.model_selection import StratifiedGroupKFold
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+
+SEED = 42
+N_SPLITS = 5
+TOP_KS = (100, 500)
+
+
+# ---------------------------------------------------------------------------
+# Folds
+# ---------------------------------------------------------------------------
+def county_folds(frame: pd.DataFrame, label: str = "y", n_splits: int = N_SPLITS, seed: int = SEED,
+                 group_col: str = "county_fips") -> list[tuple[np.ndarray, np.ndarray]]:
+    """County-grouped folds, stratified on the label so positive rates stay similar across folds."""
+    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    return list(splitter.split(frame, frame[label], groups=frame[group_col]))
+
+
+def fold_balance(frame: pd.DataFrame, folds, label: str = "y", group_col: str = "county_fips") -> pd.DataFrame:
+    """Per-fold size, county count, positive rate and largest county share of the test fold."""
+    rows = []
+    for k, (_, test_idx) in enumerate(folds):
+        test = frame.iloc[test_idx]
+        sizes = test[group_col].value_counts()
+        rows.append({
+            "fold": k,
+            "tracts": len(test),
+            "counties": test[group_col].nunique(),
+            "positives": int(test[label].sum()),
+            "positive_rate": test[label].mean(),
+            "largest_county": sizes.index[0],
+            "largest_county_share": sizes.iloc[0] / len(test),
+        })
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+def ranking_metrics(y, score, ks=TOP_KS) -> dict:
+    """
+    Threshold-free ranking quality. Higher `score` = more likely positive.
+
+    - roc_auc, pr_auc (average precision)
+    - precision@k and lift@k (precision@k / base rate) for each k
+    - recall_top10pct: share of all positives captured in the top 10% of tracts
+    """
+    y = np.asarray(y).astype(int)
+    score = np.asarray(score, dtype=float)
+    ok = ~np.isnan(score)
+    y, score = y[ok], score[ok]
+    base = y.mean()
+    order = np.argsort(-score, kind="mergesort")
+    out = {"n": len(y), "positives": int(y.sum()), "base_rate": base,
+           "roc_auc": roc_auc_score(y, score) if 0 < y.sum() < len(y) else np.nan,
+           "pr_auc": average_precision_score(y, score) if y.sum() > 0 else np.nan}
+    for k in ks:
+        if k <= len(y):
+            p = y[order[:k]].mean()
+            out[f"precision@{k}"] = p
+            out[f"lift@{k}"] = p / base if base > 0 else np.nan
+    top = max(1, int(round(0.10 * len(y))))
+    out["recall_top10pct"] = y[order[:top]].sum() / y.sum() if y.sum() > 0 else np.nan
+    return out
+
+
+def chance_metrics(y, ks=TOP_KS) -> dict:
+    """Expected metrics of a random ranking (the no-skill baseline)."""
+    y = np.asarray(y).astype(int)
+    base = y.mean()
+    out = {"n": len(y), "positives": int(y.sum()), "base_rate": base, "roc_auc": 0.5, "pr_auc": base}
+    for k in ks:
+        if k <= len(y):
+            out[f"precision@{k}"] = base
+            out[f"lift@{k}"] = 1.0
+    out["recall_top10pct"] = 0.10
+    return out
+
+
+def evaluate(y, score, folds=None, is_probability: bool = False, **tags) -> pd.DataFrame:
+    """
+    Metrics for one score vector: a 'pooled' row plus one row per fold (if
+    folds given). Brier score is added only for calibrated probabilities.
+    `tags` (e.g. model=, snapshot=, target=) are copied onto every row.
+    """
+    y = np.asarray(y).astype(int)
+    score = np.asarray(score, dtype=float)
+    rows = [{"scope": "pooled", **ranking_metrics(y, score)}]
+    if is_probability:
+        rows[0]["brier"] = brier_score_loss(y, score)
+    for k, (_, test_idx) in enumerate(folds or []):
+        row = {"scope": f"fold_{k}", **ranking_metrics(y[test_idx], score[test_idx], ks=(100,))}
+        if is_probability:
+            row["brier"] = brier_score_loss(y[test_idx], score[test_idx])
+        rows.append(row)
+    return pd.DataFrame([{**tags, **r} for r in rows])
+
+
+def evaluate_baselines(frame: pd.DataFrame, label: str = "y", folds=None, **tags) -> pd.DataFrame:
+    """Chance and as-of desert-score baselines. The raw desert score is used as
+    the ranking (higher = more underserved), so its AUC may fall below 0.5."""
+    chance = pd.DataFrame([{**tags, "model": "chance", "scope": "pooled", **chance_metrics(frame[label])}])
+    desert = evaluate(frame[label], frame["desert_score"], folds, model="desert_score", **tags)
+    return pd.concat([chance, desert], ignore_index=True)
