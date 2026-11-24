@@ -81,3 +81,23 @@ def test_missing_census_key_raises(monkeypatch):
     monkeypatch.setattr(fetch_census, "CENSUS_API_KEY", "")
     with pytest.raises(RuntimeError):
         fetch_census.fetch_acs_ca_demographics_2024()
+
+
+def test_default_demographics_loader_ignores_historical_vintages(tmp_path):
+    from analysis.coverage_metrics import load_demographics
+
+    pd.DataFrame({"GEOID": ["06001000100"], "total_population": [100]}).to_csv(
+        tmp_path / "census_data_2026-01-01.csv", index=False)
+    (tmp_path / "acs").mkdir()
+    pd.DataFrame({"GEOID": ["06001000100"], "total_population": [999]}).to_csv(
+        tmp_path / "acs" / "acs2022_census.csv", index=False)
+
+    assert load_demographics(tmp_path)["total_population"].tolist() == [100]
+    explicit = load_demographics(path=tmp_path / "acs" / "acs2022_census.csv")
+    assert explicit["total_population"].tolist() == [999]
+
+
+def test_historical_vintage_path_is_outside_default_glob():
+    path = fetch_census.acs_vintage_path(2022)
+    assert path.parent.name == "acs"
+    assert not path.name.startswith("census_data_")

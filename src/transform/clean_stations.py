@@ -37,6 +37,7 @@ def find_latest_files(directory: Path = RAW_DIR) -> tuple[Path, Path]:
 # AFDC status codes: E = open, P = planned, T = temporarily unavailable
 OPEN_STATUS = ("E",)
 PLANNED_STATUS = ("P",)
+HISTORY_STATUS = ("E", "T")
 
 
 def clean_ev_station(raw_path: Path, status_codes: tuple[str, ...] | None = OPEN_STATUS) -> GeoDataFrame:
@@ -177,6 +178,13 @@ if __name__ == '__main__':
     ev_planned = clean_ev_station(ev_path, status_codes=PLANNED_STATUS)
     print(f"  Planned rows:   {len(ev_planned)}")
     save_processed(ev_planned, "ev_stations_planned.parquet")
+
+    # Open + temporarily unavailable stations with open_date, for the siting
+    # model's historical (as-of) snapshots: T stations were open in the past.
+    print(f"\nCleaning EV station history (open + temporarily unavailable)...")
+    ev_history = clean_ev_station(ev_path, status_codes=HISTORY_STATUS)
+    print(f"  History rows:   {len(ev_history)}")
+    save_processed(ev_history, "ev_stations_history.parquet")
 
     print(f"\nCleaning gas stations...")
     gas_clean = clean_gas_station(gas_path)
