@@ -118,3 +118,115 @@ def evaluate_baselines(frame: pd.DataFrame, label: str = "y", folds=None, **tags
     chance = pd.DataFrame([{**tags, "model": "chance", "scope": "pooled", **chance_metrics(frame[label])}])
     desert = evaluate(frame[label], frame["desert_score"], folds, model="desert_score", **tags)
     return pd.concat([chance, desert], ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+# Skewed non-negative features, log1p-transformed for logistic regression only
+# (trees are insensitive to monotonic transforms).
+LOG_FEATURES = [
+    "total_population", "total_households", "level2_ports", "dcfc_ports", "ports_per_sq_km",
+    "nearest_dcfc_km", "dcfc_stations_within_5km", "dcfc_stations_within_10km",
+    "gas_station_count", "gas_access_count_2km", "nearest_highway_km", "tract_area_sq_km",
+]
+
+# Grids extend toward strong regularization: on the 2020 snapshot (485
+# positives) the simplest settings won at the edge of a narrower grid.
+LOGREG_GRID = [{"C": c} for c in (0.0003, 0.001, 0.003, 0.01, 0.1, 1.0)]
+LGBM_GRID = [
+    {"num_leaves": nl, "learning_rate": 0.03, "n_estimators": ne, "min_child_samples": mcs}
+    for nl in (4, 7, 15)
+    for ne in (100, 200, 400)
+    for mcs in (20, 50, 100)
+]
+
+
+def feature_matrix(frame: pd.DataFrame, features: list[str]) -> pd.DataFrame:
+    return frame[features].apply(pd.to_numeric, errors="coerce").astype(float)
+
+
+def _log1p_skewed(X: pd.DataFrame) -> pd.DataFrame:
+    X = X.copy()
+    cols = [c for c in LOG_FEATURES if c in X.columns]
+    X[cols] = np.log1p(X[cols].clip(lower=0))
+    return X
+
+
+def make_logreg(C: float = 1.0):
+    """Log-transform skewed features, impute medians, standardize, then an
+    unweighted logistic regression (no class weighting, so probabilities
+    stay calibrated)."""
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import FunctionTransformer, StandardScaler
+
+    return Pipeline([
+        ("log", FunctionTransformer(_log1p_skewed)),
+        ("impute", SimpleImputer(strategy="median")),
+        ("scale", StandardScaler()),
+        ("clf", LogisticRegression(C=C, max_iter=5000)),
+    ])
+
+
+def make_lgbm(**params):
+    """LightGBM with deterministic, row-wise training and a fixed thread count
+    so results are reproducible. No class reweighting."""
+    from lightgbm import LGBMClassifier
+
+    defaults = {
+        "objective": "binary",
+        "subsample": 0.8,
+        "subsample_freq": 1,
+        "colsample_bytree": 0.8,
+        "random_state": SEED,
+        "deterministic": True,
+        "force_row_wise": True,
+        "n_jobs": 4,
+        "verbose": -1,
+    }
+    return LGBMClassifier(**{**defaults, **params})
+
+
+MODEL_FACTORIES = {"logreg": make_logreg, "lightgbm": make_lgbm}
+MODEL_GRIDS = {"logreg": LOGREG_GRID, "lightgbm": LGBM_GRID}
+
+
+def oof_predict(factory, X: pd.DataFrame, y, folds) -> np.ndarray:
+    """Out-of-fold predicted probabilities: each row is predicted by a model
+    that never saw its county."""
+    y = np.asarray(y).astype(int)
+    pred = np.full(len(y), np.nan)
+    for train_idx, test_idx in folds:
+        model = factory()
+        model.fit(X.iloc[train_idx], y[train_idx])
+        pred[test_idx] = model.predict_proba(X.iloc[test_idx])[:, 1]
+    return pred
+
+
+def tune(model: str, frame: pd.DataFrame, features: list[str], label: str = "y",
+         grid: list[dict] | None = None) -> tuple[dict, pd.DataFrame]:
+    """
+    Picks hyperparameters by pooled out-of-fold PR-AUC with county-grouped CV
+    on `frame`. Call this on the 2020 backtest snapshot only, then freeze the
+    winner, so the reported 2022 metrics are not optimistically biased.
+    """
+    grid = grid if grid is not None else MODEL_GRIDS[model]
+    factory = MODEL_FACTORIES[model]
+    X, y = feature_matrix(frame, features), frame[label].to_numpy()
+    folds = county_folds(frame, label=label)
+    rows = []
+    for i, params in enumerate(grid):
+        pred = oof_predict(lambda: factory(**params), X, y, folds)
+        rows.append({"grid_index": i, **params,
+                     "pr_auc": average_precision_score(y, pred), "roc_auc": roc_auc_score(y, pred)})
+    results = pd.DataFrame(rows).sort_values("pr_auc", ascending=False, kind="mergesort").reset_index(drop=True)
+    best = dict(grid[int(results.loc[0, "grid_index"])])
+    return best, results
+
+
+def fit_model(model: str, params: dict, frame: pd.DataFrame, features: list[str], label: str = "y"):
+    est = MODEL_FACTORIES[model](**params)
+    est.fit(feature_matrix(frame, features), frame[label].to_numpy().astype(int))
+    return est

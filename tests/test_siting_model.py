@@ -81,3 +81,49 @@ def test_baselines(frame):
     assert set(pooled.index) == {"chance", "desert_score"}
     assert pooled.loc["chance", "roc_auc"] == 0.5
     assert (out["snapshot"] == "test").all()
+
+
+FEATS = ["signal", "noise"]
+
+
+def test_oof_predict_covers_every_row(frame):
+    from analysis.siting_model import feature_matrix, make_logreg, oof_predict
+
+    folds = county_folds(frame)
+    pred = oof_predict(make_logreg, feature_matrix(frame, FEATS), frame["y"], folds)
+    assert not np.isnan(pred).any()
+    assert ranking_metrics(frame["y"], pred)["roc_auc"] > 0.7
+
+
+def test_lightgbm_is_deterministic(frame):
+    from analysis.siting_model import feature_matrix, make_lgbm, oof_predict
+
+    folds = county_folds(frame)
+    X = feature_matrix(frame, FEATS)
+    a = oof_predict(lambda: make_lgbm(n_estimators=50, num_leaves=7), X, frame["y"], folds)
+    b = oof_predict(lambda: make_lgbm(n_estimators=50, num_leaves=7), X, frame["y"], folds)
+    np.testing.assert_array_equal(a, b)
+
+
+def test_county_folds_are_deterministic(frame):
+    a = [t.tolist() for _, t in county_folds(frame)]
+    b = [t.tolist() for _, t in county_folds(frame)]
+    assert a == b
+
+
+def test_tune_returns_a_grid_point(frame):
+    from analysis.siting_model import tune
+
+    grid = [{"C": 0.01}, {"C": 1.0}]
+    best, results = tune("logreg", frame, FEATS, grid=grid)
+    assert best in grid
+    assert len(results) == 2 and results["pr_auc"].is_monotonic_decreasing
+
+
+def test_logreg_handles_missing_values(frame):
+    from analysis.siting_model import fit_model
+
+    df = frame.copy()
+    df.loc[::7, "signal"] = np.nan
+    model = fit_model("logreg", {"C": 1.0}, df, FEATS)
+    assert np.isfinite(model.predict_proba(df[FEATS])[:, 1]).all()
