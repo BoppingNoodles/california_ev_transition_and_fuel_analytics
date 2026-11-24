@@ -230,3 +230,256 @@ def fit_model(model: str, params: dict, frame: pd.DataFrame, features: list[str]
     est = MODEL_FACTORIES[model](**params)
     est.fit(feature_matrix(frame, features), frame[label].to_numpy().astype(int))
     return est
+
+
+# ---------------------------------------------------------------------------
+# Experiment, explanation and outputs
+# ---------------------------------------------------------------------------
+MAIN_CUTOFF = "2022-12-31"
+SHORT_LABEL_END = "2024-12-31"  # equal-length (2-year) comparison window
+BACKTEST_CUTOFF, BACKTEST_LABEL_END = "2020-12-31", "2022-12-31"
+FINAL_MODEL = "lightgbm"
+
+
+def add_flags(pred: pd.DataFrame, proba_col: str = "oof_lightgbm") -> pd.DataFrame:
+    """
+    - operator_pattern_gap: out-of-fold probability in the top decile but no
+      new DCFC (looks like where operators build, yet they didn't). Not an
+      equity measure.
+    - equity_gap: as-of desert score in the top decile (underserved) and
+      out-of-fold probability in the bottom half (operators unlikely to come).
+    """
+    pred = pred.copy()
+    p = pred[proba_col]
+    pred["operator_pattern_gap"] = (p >= p.quantile(0.9)) & (pred["y"] == 0)
+    pred["equity_gap"] = (pred["desert_score"] >= pred["desert_score"].quantile(0.9)) & (p <= p.median())
+    return pred
+
+
+def shap_values_binary(model, X: pd.DataFrame) -> np.ndarray:
+    """SHAP values for the positive class, handling the list-of-arrays,
+    3-D and 2-D output formats that different shap versions return."""
+    import warnings
+
+    import shap
+
+    with warnings.catch_warnings():
+        # shap >= 0.45 warns that LightGBM binary output format changed; handled below
+        warnings.filterwarnings("ignore", message="LightGBM binary classifier with TreeExplainer")
+        values = shap.TreeExplainer(model).shap_values(X)
+    if isinstance(values, list):
+        values = values[-1]
+    values = np.asarray(values)
+    if values.ndim == 3:
+        values = values[..., -1]
+    return values
+
+
+def save_figures(s22: pd.DataFrame, oof: dict, final_model, features: list[str], figures_dir: Path):
+    """PR curves, calibration curve and SHAP plots for the main snapshot.
+    Returns (paths, shap importance table)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import shap
+    from sklearn.calibration import calibration_curve
+    from sklearn.metrics import precision_recall_curve
+
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    y = s22["y"].to_numpy()
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    curves = {"desert score (baseline)": s22["desert_score"].to_numpy(),
+              **{f"{m} (out-of-fold)": p for m, p in oof.items()}}
+    for name, score in curves.items():
+        prec, rec, _ = precision_recall_curve(y, score)
+        ax.plot(rec, prec, label=f"{name}  AP={average_precision_score(y, score):.3f}")
+    ax.axhline(y.mean(), color="grey", ls="--", lw=1, label=f"chance  AP={y.mean():.3f}")
+    ax.set(xlabel="Recall", ylabel="Precision", title="New DCFC station after 2022 (county-grouped CV)")
+    ax.legend(fontsize=8)
+    paths["pr_curve"] = figures_dir / "siting_pr_curve.png"
+    fig.tight_layout()
+    fig.savefig(paths["pr_curve"], dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(5, 5))
+    for m, p in oof.items():
+        frac, mean_pred = calibration_curve(y, p, n_bins=10, strategy="quantile")
+        ax.plot(mean_pred, frac, marker="o", label=m)
+    ax.plot([0, 1], [0, 1], color="grey", ls="--", lw=1)
+    ax.set(xlabel="Predicted probability", ylabel="Observed rate", title="Calibration (out-of-fold, 2022 snapshot)")
+    ax.legend()
+    paths["calibration"] = figures_dir / "siting_calibration.png"
+    fig.tight_layout()
+    fig.savefig(paths["calibration"], dpi=150)
+    plt.close(fig)
+
+    X = feature_matrix(s22, features)
+    sv = shap_values_binary(final_model, X)
+    shap.summary_plot(sv, X, show=False, max_display=len(features))
+    paths["shap_summary"] = figures_dir / "siting_shap_summary.png"
+    plt.savefig(paths["shap_summary"], dpi=150, bbox_inches="tight")
+    plt.close("all")
+
+    importance = (pd.DataFrame({"feature": features, "mean_abs_shap": np.abs(sv).mean(axis=0)})
+                  .sort_values("mean_abs_shap", ascending=False, kind="mergesort").reset_index(drop=True))
+    for feat in importance["feature"].head(3):
+        shap.dependence_plot(feat, sv, X, show=False, interaction_index=None)
+        paths[f"shap_dependence_{feat}"] = figures_dir / f"siting_shap_dependence_{feat}.png"
+        plt.savefig(paths[f"shap_dependence_{feat}"], dpi=150, bbox_inches="tight")
+        plt.close("all")
+    return paths, importance
+
+
+def run_experiment(main_label_end: str, forecast_cutoff: str, inputs_by_year: dict,
+                   features: list[str] | None = None) -> dict:
+    """
+    Runs the full siting experiment and returns tables (no file I/O).
+
+    inputs_by_year maps ACS year -> build_snapshot inputs (see
+    siting_features.load_snapshot_inputs); years 2020, 2021, 2022 and 2024
+    are used.
+    """
+    try:
+        from .siting_features import FEATURES, LOCATION_FEATURES, build_snapshot, make_labels
+    except ImportError:
+        from siting_features import FEATURES, LOCATION_FEATURES, build_snapshot, make_labels  # type: ignore[no-redef]
+    features = features or FEATURES
+
+    def snapshot(year, cutoff, label_end):
+        return build_snapshot(**inputs_by_year[year], cutoff=cutoff, label_end=label_end)
+
+    s20 = snapshot(2020, BACKTEST_CUTOFF, BACKTEST_LABEL_END)
+    s22 = snapshot(2022, MAIN_CUTOFF, main_label_end)
+    s22 = make_labels(s22, inputs_by_year[2022]["tracts"], inputs_by_year[2022]["stations"],
+                      MAIN_CUTOFF, SHORT_LABEL_END, suffix="_2yr")
+    s22_acs21 = snapshot(2021, MAIN_CUTOFF, main_label_end)
+    s_now = snapshot(2024, forecast_cutoff, None)
+
+    # 1. Tune on the 2020 snapshot only, then freeze
+    params, tuning = {}, []
+    for m in MODEL_FACTORIES:
+        params[m], res = tune(m, s20, features)
+        tuning.append(res.assign(model=m))
+        print(f"Tuned {m} on the 2020 snapshot: {params[m]}")
+
+    metrics = []
+    folds = county_folds(s22, "y")
+    balance = fold_balance(s22, folds)
+    X22 = feature_matrix(s22, features)
+    tag = dict(snapshot="2022", validation="county_cv")
+
+    # 2. Main snapshot: baselines and models, pooled and per fold
+    metrics.append(evaluate_baselines(s22, "y", folds, target="y", **tag))
+    oof = {}
+    for m in MODEL_FACTORIES:
+        oof[m] = oof_predict(lambda: MODEL_FACTORIES[m](**params[m]), X22, s22["y"], folds)
+        metrics.append(evaluate(s22["y"], oof[m], folds, is_probability=True, model=m, target="y", **tag))
+
+    # 3. Target variants and sensitivity runs (LightGBM vs baselines, pooled)
+    def lgbm():
+        return make_lgbm(**params["lightgbm"])
+
+    variants = {
+        "y_dedup": (s22, "y_dedup", features),
+        "y_2yr": (s22, "y_2yr", features),
+        "y_first": (s22[s22["dcfc_ports"] == 0].reset_index(drop=True), "y_first", features),
+        "y|with_latlon": (s22, "y", features + LOCATION_FEATURES),
+        "y|acs2021": (s22_acs21, "y", features),
+    }
+    for name, (frame, label, feats) in variants.items():
+        v_folds = county_folds(frame, label)
+        pred = oof_predict(lgbm, feature_matrix(frame, feats), frame[label], v_folds)
+        metrics.append(evaluate(frame[label], pred, None, is_probability=True, model="lightgbm", target=name, **tag))
+        metrics.append(evaluate_baselines(frame, label, None, target=name, **tag).query("scope == 'pooled'"))
+
+    # 4. Forward backtest: train on the 2020 snapshot, test on 2022 (both windows)
+    bt = dict(snapshot="2020->2022", validation="forward_backtest")
+    for m in MODEL_FACTORIES:
+        pred = fit_model(m, params[m], s20, features).predict_proba(X22)[:, 1]
+        for label in ("y", "y_2yr"):
+            metrics.append(evaluate(s22[label], pred, None, model=m, target=label, **bt))
+    for label in ("y", "y_2yr"):
+        metrics.append(evaluate_baselines(s22, label, None, target=label, **bt).query("scope == 'pooled'"))
+
+    # 5. Final model on all of the 2022 snapshot; forecast from the latest snapshot.
+    # 2026 supply is far beyond the 2022 training range, so forecast_proba is
+    # meant as a ranking, not a calibrated probability.
+    final = fit_model(FINAL_MODEL, params[FINAL_MODEL], s22, features)
+    s_now = s_now.assign(forecast_proba=final.predict_proba(feature_matrix(s_now, features))[:, 1])
+    s_now["forecast_rank"] = s_now["forecast_proba"].rank(ascending=False, method="first").astype(int)
+
+    keep = ["GEOID", "county", "county_fips", "total_population", "dcfc_ports", "desert_score",
+            "y", "y_2yr", "y_dedup", "y_first", "new_dcfc_stations"]
+    pred = s22[keep].rename(columns={"dcfc_ports": "dcfc_ports_2022", "desert_score": "desert_score_2022"})
+    for m, p in oof.items():
+        pred[f"oof_{m}"] = p
+    pred = add_flags(pred.rename(columns={"desert_score_2022": "desert_score"}), "oof_lightgbm") \
+        .rename(columns={"desert_score": "desert_score_2022"})
+    now = s_now[["GEOID", "county", "forecast_proba", "forecast_rank", "dcfc_ports"]] \
+        .rename(columns={"dcfc_ports": "dcfc_ports_now", "county": "county_now"})
+    pred = pred.merge(now, on="GEOID", how="outer")
+    pred["county"] = pred["county"].fillna(pred.pop("county_now"))
+    for flag in ("operator_pattern_gap", "equity_gap"):  # tracts only in the forecast snapshot
+        pred[flag] = pred[flag].astype("boolean").fillna(False).astype(bool)
+    pred = pred.sort_values("oof_lightgbm", ascending=False, kind="mergesort", na_position="last").reset_index(drop=True)
+
+    return {
+        "metrics": pd.concat(metrics, ignore_index=True),
+        "fold_balance": balance,
+        "tuning": pd.concat(tuning, ignore_index=True),
+        "params": params,
+        "predictions": pred,
+        "final_model": final,
+        "oof": oof,
+        "s22": s22,
+        "features": features,
+    }
+
+
+def run_and_export() -> dict:
+    """Loads real inputs, runs the experiment, and writes tables, figures and the model."""
+    import geopandas as gpd
+    import joblib
+
+    from config import FIGURES_DIR, MODELS_DIR, PROCESSED_DIR, TABLES_DIR
+    try:
+        from .siting_features import load_snapshot_inputs
+    except ImportError:
+        from siting_features import load_snapshot_inputs  # type: ignore[no-redef]
+
+    ev = gpd.read_parquet(PROCESSED_DIR / "ev_stations_history.parquet", columns=["source_snapshot_date", "geometry"])
+    snapshot_date = str(ev["source_snapshot_date"].max())
+    print(f"AFDC snapshot date: {snapshot_date}")
+
+    inputs = {year: load_snapshot_inputs(year) for year in (2020, 2021, 2022, 2024)}
+    result = run_experiment(snapshot_date, snapshot_date, inputs)
+
+    TABLES_DIR.mkdir(parents=True, exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    result["metrics"].to_csv(TABLES_DIR / "siting_model_metrics.csv", index=False)
+    result["fold_balance"].to_csv(TABLES_DIR / "siting_fold_balance.csv", index=False)
+    result["tuning"].to_csv(TABLES_DIR / "siting_tuning.csv", index=False)
+    result["predictions"].to_csv(TABLES_DIR / "siting_predictions.csv", index=False)
+    joblib.dump({"model": result["final_model"], "features": result["features"], "params": result["params"],
+                 "trained_on": f"cutoff {MAIN_CUTOFF}, labels to {snapshot_date}"},
+                MODELS_DIR / "siting_model.joblib")
+
+    _, importance = save_figures(result["s22"], result["oof"], result["final_model"], result["features"], FIGURES_DIR)
+    importance.to_csv(TABLES_DIR / "siting_shap_importance.csv", index=False)
+    result["shap_importance"] = importance
+
+    m = result["metrics"]
+    cols = ["snapshot", "validation", "model", "roc_auc", "pr_auc", "precision@100", "lift@100", "recall_top10pct"]
+    print("\nHeadline metrics (target: new DCFC station after the cutoff):")
+    print(m[(m.scope == "pooled") & (m.target == "y")][cols].round(3).to_string(index=False))
+    flags = result["predictions"]
+    print(f"\nFlags: operator_pattern_gap={int(flags['operator_pattern_gap'].sum())}, "
+          f"equity_gap={int(flags['equity_gap'].sum())}")
+    print(f"Saved tables to {TABLES_DIR}, figures to {FIGURES_DIR}, model to {MODELS_DIR}")
+    return result
+
+
+if __name__ == "__main__":
+    run_and_export()

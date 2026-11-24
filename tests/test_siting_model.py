@@ -127,3 +127,27 @@ def test_logreg_handles_missing_values(frame):
     df.loc[::7, "signal"] = np.nan
     model = fit_model("logreg", {"C": 1.0}, df, FEATS)
     assert np.isfinite(model.predict_proba(df[FEATS])[:, 1]).all()
+
+
+def test_add_flags_definitions():
+    from analysis.siting_model import add_flags
+
+    pred = pd.DataFrame({
+        "y": [0, 1] + [0] * 18,
+        "oof_lightgbm": np.linspace(1, 0, 20),  # rows 0-1 are the top decile
+        "desert_score": np.linspace(0, 100, 20),  # rows 18-19 are the top decile
+    })
+    out = add_flags(pred)
+    assert out["operator_pattern_gap"].tolist() == [True] + [False] * 19  # top decile, no new DCFC
+    assert out["equity_gap"].tolist() == [False] * 18 + [True, True]     # underserved, low probability
+
+
+def test_shap_values_binary_shape(frame):
+    from analysis.siting_model import feature_matrix, fit_model, shap_values_binary
+
+    model = fit_model("lightgbm", {"n_estimators": 30, "num_leaves": 4}, frame, FEATS)
+    X = feature_matrix(frame, FEATS)
+    sv = shap_values_binary(model, X)
+    assert sv.shape == X.shape
+    # The informative feature matters more than noise
+    assert np.abs(sv[:, 0]).mean() > np.abs(sv[:, 1]).mean()
