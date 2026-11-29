@@ -93,6 +93,11 @@ def chance_metrics(y, ks=TOP_KS) -> dict:
     return out
 
 
+def _brier(y: np.ndarray, score: np.ndarray) -> float:
+    ok = ~np.isnan(score)
+    return float(brier_score_loss(y[ok], score[ok])) if ok.any() else np.nan
+
+
 def evaluate(y, score, folds=None, is_probability: bool = False, **tags) -> pd.DataFrame:
     """
     Metrics for one score vector: a 'pooled' row plus one row per fold (if
@@ -103,11 +108,11 @@ def evaluate(y, score, folds=None, is_probability: bool = False, **tags) -> pd.D
     score = np.asarray(score, dtype=float)
     rows = [{"scope": "pooled", **ranking_metrics(y, score)}]
     if is_probability:
-        rows[0]["brier"] = brier_score_loss(y, score)
+        rows[0]["brier"] = _brier(y, score)
     for k, (_, test_idx) in enumerate(folds or []):
         row = {"scope": f"fold_{k}", **ranking_metrics(y[test_idx], score[test_idx], ks=(100,))}
         if is_probability:
-            row["brier"] = brier_score_loss(y[test_idx], score[test_idx])
+            row["brier"] = _brier(y[test_idx], score[test_idx])
         rows.append(row)
     return pd.DataFrame([{**tags, **r} for r in rows])
 
@@ -420,7 +425,9 @@ def run_experiment(main_label_end: str, forecast_cutoff: str, inputs_by_year: di
     now = s_now[["GEOID", "county", "forecast_proba", "forecast_rank", "dcfc_ports"]] \
         .rename(columns={"dcfc_ports": "dcfc_ports_now", "county": "county_now"})
     pred = pred.merge(now, on="GEOID", how="outer")
-    pred["county"] = pred["county"].fillna(pred.pop("county_now"))
+    pred["county"] = pred["county"].combine_first(pred.pop("county_now"))
+    pred["county_fips"] = pred["county_fips"].fillna(pred["GEOID"].astype(str).str[:5])
+    pred["forecast_rank"] = pred["forecast_rank"].astype("Int64")
     for flag in ("operator_pattern_gap", "equity_gap"):  # tracts only in the forecast snapshot
         pred[flag] = pred[flag].astype("boolean").fillna(False).astype(bool)
     pred = pred.sort_values("oof_lightgbm", ascending=False, kind="mergesort", na_position="last").reset_index(drop=True)

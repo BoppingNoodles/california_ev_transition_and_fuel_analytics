@@ -155,3 +155,20 @@ def test_stations_as_of_is_inclusive(siting_stations):
 def test_income_is_percentile_within_snapshot(snapshot):
     assert snapshot["median_income_pctile"].between(0, 1).all()
     assert snapshot["zero_vehicle_share"].between(0, 1).all()
+
+
+def test_make_labels_handles_int_geoid_and_duplicate_station_index(
+    siting_tracts, siting_demographics, siting_stations, siting_gas, siting_highways
+):
+    int_tracts = siting_tracts.copy()
+    int_tracts["GEOID"] = int_tracts["GEOID"].astype("int64")
+    int_demo = siting_demographics.copy()
+    int_demo["GEOID"] = int_demo["GEOID"].astype("int64")
+    dup_stations = pd.concat([siting_stations, siting_stations.iloc[[2]]])  # duplicate index labels
+
+    snap = build_snapshot(
+        int_tracts, int_demo, dup_stations, siting_gas, siting_highways,
+        cutoff=CUTOFF, label_end=LABEL_END, centroids_path=NO_CENTROIDS,
+    )
+    assert snap["y"].sum() == 3
+    assert snap["new_dcfc_stations"].max() >= 1

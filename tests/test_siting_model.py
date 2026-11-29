@@ -151,3 +151,92 @@ def test_shap_values_binary_shape(frame):
     assert sv.shape == X.shape
     # The informative feature matters more than noise
     assert np.abs(sv[:, 0]).mean() > np.abs(sv[:, 1]).mean()
+
+
+def test_evaluate_handles_nan_probabilities(frame):
+    folds = county_folds(frame)
+    scores = np.where(np.arange(len(frame)) % 10 == 0, np.nan, 0.25)
+    out = evaluate(frame["y"], scores, folds, is_probability=True, model="nan_test")
+    assert out["brier"].notna().all()
+
+    all_nan = np.full(len(frame), np.nan)
+    out_nan = evaluate(frame["y"], all_nan, is_probability=True, model="all_nan")
+    assert np.isnan(out_nan.loc[0, "brier"])
+
+
+def test_run_experiment_outer_merge_backfills_county_fips_and_nullable_rank(monkeypatch):
+    from pathlib import Path
+    import geopandas as gpd
+    from shapely.geometry import LineString, Point, box
+    import analysis.siting_model as sm
+
+    size = 5_000
+    tracts = gpd.GeoDataFrame(
+        [
+            {
+                "GEOID": f"06{c:03d}{k:06d}",
+                "ALAND": size ** 2,
+                "geometry": box(c * size, k * size, (c + 1) * size, (k + 1) * size),
+            }
+            for c in range(1, 11)
+            for k in range(3)
+        ],
+        crs="EPSG:3310",
+    )
+
+    def make_demo(pop_overrides):
+        pops = np.full(len(tracts), 2500.0)
+        for idx, val in pop_overrides.items():
+            pops[idx] = val
+        return pd.DataFrame({
+            "GEOID": tracts["GEOID"],
+            "NAME": [f"Tract {i}, County{i // 3}, California" for i in range(len(tracts))],
+            "total_population": pops,
+            "median_income": np.linspace(40_000, 120_000, len(tracts)),
+            "total_households": (pops / 2.5).round(),
+            "no_vehicle_households": (pops / 25.0).round(),
+        })
+
+    # Place pre-cutoff, 2021-2022, 2023-2024, and 2025 DCFC stations across distinct counties
+    stations = gpd.GeoDataFrame(
+        [
+            {"station_id": i + 1, "open_date": dt, "dcfc_ports": 4, "level1_ports": 0,
+             "level2_ports": 2, "total_ev_ports": 6,
+             "geometry": Point(c * size + 2500, 2500)}
+            for i, (c, dt) in enumerate([
+                (1, "2019-06-01"), (2, "2021-05-01"), (3, "2021-08-01"), (4, "2022-02-01"),
+                (5, "2022-04-01"), (6, "2022-09-01"), (7, "2023-03-01"), (8, "2023-09-01"),
+                (9, "2024-04-01"), (10, "2024-08-01"), (3, "2024-10-01"), (4, "2025-01-15"),
+                (5, "2025-06-01"),
+            ])
+        ],
+        crs="EPSG:3310",
+    )
+    gas = gpd.GeoDataFrame(
+        {"station_id": [1, 2]},
+        geometry=[Point(7500, 2500), Point(17500, 2500)],
+        crs="EPSG:3310",
+    )
+    highways = gpd.GeoDataFrame(geometry=[LineString([(5_000, 2500), (55_000, 2500)])], crs="EPSG:3310")
+
+    # Tract 0: 0 pop in 2022 -> populated in 2024 (s_now-only); Tract 1: populated in 2022 -> 0 pop in 2024
+    demo_22 = make_demo({0: 0.0})
+    demo_24 = make_demo({1: 0.0})
+    base_inputs = {"tracts": tracts, "stations": stations, "gas": gas, "highways": highways,
+                   "centroids_path": Path("does-not-exist.csv")}
+    inputs = {
+        2020: {**base_inputs, "demographics": make_demo({})},
+        2021: {**base_inputs, "demographics": demo_22},
+        2022: {**base_inputs, "demographics": demo_22},
+        2024: {**base_inputs, "demographics": demo_24},
+    }
+
+    monkeypatch.setitem(sm.MODEL_GRIDS, "logreg", [{"C": 1.0}])
+    monkeypatch.setitem(sm.MODEL_GRIDS, "lightgbm", [{"n_estimators": 10, "num_leaves": 4, "min_child_samples": 2}])
+    res = sm.run_experiment("2026-01-01", "2026-01-01", inputs)
+    pred = res["predictions"].set_index("GEOID")
+
+    assert pred["county_fips"].notna().all()
+    assert pred["forecast_rank"].dtype == pd.Int64Dtype()
+    assert pd.isna(pred.loc[tracts.loc[1, "GEOID"], "forecast_rank"])
+    assert pred.loc[tracts.loc[0, "GEOID"], "county_fips"] == tracts.loc[0, "GEOID"][:5]

@@ -30,8 +30,11 @@ def load_demographics(dir: Path=RAW_DIR, path: Path=None) -> pd.DataFrame:
     """Load California ACS CSV: `path` if given, else the latest census_data_*.csv in `dir`
     (historical vintages live in data/raw/acs/ and are never picked up by the glob)."""
     if path is not None:
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"Demographics file not found at {path}. Run src/ingest/fetch_census.py first.")
         census_csv = pd.read_csv(path, dtype={"GEOID": str, "state": str, "county": str, "tract": str})
-        print(f"Loaded {Path(path).name} with {len(census_csv)} tracts")
+        print(f"Loaded {path.name} with {len(census_csv)} tracts")
         return census_csv
 
     census_files = sorted(dir.glob('census_data_*.csv'))

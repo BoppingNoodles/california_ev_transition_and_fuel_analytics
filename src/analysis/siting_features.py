@@ -128,10 +128,10 @@ def make_labels(
     frame = frame.copy()
     cutoff, label_end = _to_date(cutoff), _to_date(label_end)
     stations = stations.to_crs(frame.crs)
-    dates = _station_dates(stations)
     dcfc = _dcfc(stations)
-    new = dcfc[(dates.loc[dcfc.index] > cutoff) & (dates.loc[dcfc.index] <= label_end)]
-    existing = dcfc[dates.loc[dcfc.index] <= cutoff]
+    dates = _station_dates(dcfc)
+    new = dcfc[(dates > cutoff) & (dates <= label_end)]
+    existing = dcfc[dates <= cutoff]
 
     if not new.empty and not existing.empty:
         dist, _ = cKDTree(_coords(existing)).query(_coords(new))
@@ -139,14 +139,15 @@ def make_labels(
     else:
         new_dedup = new
 
-    tract_geoms = tracts.to_crs(frame.crs)[["GEOID", "geometry"]]
+    tract_geoms = tracts.to_crs(frame.crs)[["GEOID", "geometry"]].copy()
+    tract_geoms["GEOID"] = tract_geoms["GEOID"].astype(str)
 
     def counts(points: gpd.GeoDataFrame) -> pd.Series:
         if points.empty:
             return pd.Series(0, index=frame.index)
         joined = gpd.sjoin(points[["geometry"]], tract_geoms, predicate="within")
         per_tract = joined.groupby("GEOID").size()
-        return frame["GEOID"].map(per_tract).fillna(0).astype(int)
+        return frame["GEOID"].astype(str).map(per_tract).fillna(0).astype(int)
 
     n_new = counts(new)
     frame[f"new_dcfc_stations{suffix}"] = n_new
