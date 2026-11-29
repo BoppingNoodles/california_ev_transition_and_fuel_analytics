@@ -24,12 +24,13 @@ ROOT = Path(__file__).resolve().parent
 STEPS: list[tuple[str, str, bool, str]] = [
     ("fetch_ev", "src/ingest/fetch_afdc.py", True, "Pull AFDC EV stations"),
     ("fetch_gas", "src/ingest/fetch_gas_stations.py", True, "Pull CEC gas stations"),
-    ("fetch_census", "src/ingest/fetch_census.py", True, "Pull ACS demographics, tract shapes, population centroids"),
+    ("fetch_census", "src/ingest/fetch_census.py", True, "Pull ACS demographics (2024 + 2020-2022), tract shapes, population centroids"),
     ("fetch_highways", "src/ingest/fetch_highway.py", True, "Pull TIGER primary roads clipped to CA"),
     ("clean", "src/transform/clean_stations.py", False, "Clean EV (open + planned) and gas stations"),
     ("metrics", "src/analysis/coverage_metrics.py", False, "Tract coverage metrics"),
     ("deserts", "src/analysis/desert_detection.py", False, "Desert scores and severity"),
     ("scoring", "src/analysis/conversion_scoring.py", False, "Conversion candidate scores"),
+    ("siting", "src/analysis/siting_model.py", False, "DC fast charger siting model (ML)"),
     ("sensitivity", "src/analysis/phase5_delivery.py", False, "Scenario sensitivity tables"),
     ("map", "src/viz/maps.py", False, "Interactive Folium map"),
 ]

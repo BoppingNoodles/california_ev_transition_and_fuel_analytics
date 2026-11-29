@@ -18,5 +18,11 @@ seaborn>=0.13,<1.0
 # Phase 5 (optional interactive app)
 streamlit>=1.32,<2.0
 
+# Siting model (machine learning)
+scikit-learn>=1.6,<2.0
+lightgbm>=4.5,<5.0
+shap>=0.47,<1.0
+joblib>=1.3,<2.0
+
 # Tests
 pytest>=8.0,<10.0

@@ -26,8 +26,17 @@ def load_tracts(tracts_dir: Path=None) -> gpd.GeoDataFrame:
 
     return tracts
 
-def load_demographics(dir: Path=RAW_DIR) -> pd.DataFrame:
-    """Load California ACS CSV"""
+def load_demographics(dir: Path=RAW_DIR, path: Path=None) -> pd.DataFrame:
+    """Load California ACS CSV: `path` if given, else the latest census_data_*.csv in `dir`
+    (historical vintages live in data/raw/acs/ and are never picked up by the glob)."""
+    if path is not None:
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"Demographics file not found at {path}. Run src/ingest/fetch_census.py first.")
+        census_csv = pd.read_csv(path, dtype={"GEOID": str, "state": str, "county": str, "tract": str})
+        print(f"Loaded {path.name} with {len(census_csv)} tracts")
+        return census_csv
+
     census_files = sorted(dir.glob('census_data_*.csv'))
 
     if not census_files:
@@ -116,7 +125,8 @@ def prepare_tract_base(
         demographics["county"] = demographics["NAME"].map(parse_county_name)
 
     # Left-join so every tract geometry is preserved even if ACS data is missing
-    acs_cols = [c for c in ["GEOID", "county", "total_population", "median_income"] if c in demographics.columns]
+    acs_cols = [c for c in ["GEOID", "county", "total_population", "median_income",
+                            "total_households", "no_vehicle_households"] if c in demographics.columns]
     tract_base = tract_base.merge(
         demographics[acs_cols], on="GEOID", how="left"
     )

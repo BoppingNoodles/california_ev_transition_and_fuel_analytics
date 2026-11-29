@@ -26,8 +26,10 @@ OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 MAPS_DIR = OUTPUTS_DIR / "maps"
 GEOJSON_DIR = OUTPUTS_DIR / "geojson"
 TABLES_DIR = OUTPUTS_DIR / "tables"
+MODELS_DIR = OUTPUTS_DIR / "models"
+FIGURES_DIR = OUTPUTS_DIR / "figures"
 
-for d in (RAW_DIR, PROCESSED_DIR, EXTERNAL_DIR, MAPS_DIR, GEOJSON_DIR, TABLES_DIR):
+for d in (RAW_DIR, PROCESSED_DIR, EXTERNAL_DIR, MAPS_DIR, GEOJSON_DIR, TABLES_DIR, MODELS_DIR, FIGURES_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------

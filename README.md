@@ -1,118 +1,84 @@
 # California EV Transition & Fuel Station Analytics
 
-Geospatial data science project analyzing the spatial relationship between traditional gas stations and California's EV charging network. Goals include identifying **charging deserts** and ranking **gas-to-EV conversion** candidate sites.
+An analytics and machine learning project that identifies gaps in California's EV fast-charging network, ranks existing gas stations as potential EV conversion sites, and predicts where private charging operators actually build.
 
-See [detailed_phase_by_phase_technical_guide.md](detailed_phase_by_phase_technical_guide.md) for the full execution plan, methodology, and phased roadmap.
+## Business Impact
 
-## Setup
+EV charging rollouts face a core tension: private operators build where traffic, retail, and existing chargers already cluster, leaving high-need neighborhoods behind. This project separates **community need** from **commercial operator behavior** across California's ~9,100 populated census tracts and 9,591 gas stations:
+
+- **Public funding targets (`equity_gap`):** Identifies **662 underserved tracts** where private operators are unlikely to build on their own. Only **3.5%** of these tracts gained a new fast charger after 2022 (concentrated in Los Angeles with 338 tracts, San Francisco with 102, and Alameda with 59). These are the highest-leverage locations for state grants and utility incentives.
+- **Commercial conversion targets (`operator_pattern_gap`):** Flags **586 tracts** that match the commercial profile of places operators build, yet still had no new fast charger added (led by Los Angeles with 119, Orange with 38, Riverside with 35, and San Diego with 32). These represent missed commercial opportunities for gas-to-EV site conversions.
+- **Station-level prioritization:** Scores **9,591 California gas stations** on local charging need, highway access, and competition so planners and site hosts can screen top candidates quickly.
+
+## Methodology
+
+The pipeline combines spatial scoring with a leakage-safe machine learning model:
+
+1. **Charging Desert Score (0 to 100, tract level):** Combines four equally ranked components across populated California tracts: gas station access, population density, EV port gap, and distance to the nearest open DC fast charger (DCFC). Unpopulated and water-only tracts are excluded (`not_scored`).
+2. **Gas-to-EV Conversion Score (0 to 100, station level):** Scores each gas station using its tract's desert score (30 points), distance to the nearest open DCFC (25 points), population density and highway proximity (20 points), and a baseline site placeholder (15 points), while subtracting up to 10 points each for nearby competing gas stations and planned DCFCs within 5 km.
+3. **Sensitivity Testing:** Re-runs the full scoring pipeline across multiple weighting, radius, and normalization scenarios to flag gas stations that stay consistently ranked in the top 20 across at least half of all scenarios (or top 50 across all).
+4. **Siting Prediction Model (ML, Phase 6):** Using only station and Census data available by the end of 2022, predicts which populated tracts gained at least one new DCFC station from 2023 onward (`1,057` of `9,080` tracts, or `11.6%`).
+   - **No future data leakage:** Features only count stations opened on or before the cutoff date and use historical Census vintages matching that period.
+   - **Geographic holdout testing:** Evaluates models by holding out entire counties so results measure how well patterns generalize to unseen regions, plus a forward time test (trained on 2020 data to predict 2021-2022 openings).
+   - **Models compared:** Compares Logistic Regression and LightGBM against both random chance and the 2022 Charging Desert Score baseline.
+
+## Key Results & Metrics
+
+### Network Coverage & Scoring
+- **Tract breakdown (2024 baseline):** 385 severe charging deserts, 3,954 moderate deserts, 4,742 adequate tracts, and 48 unpopulated/unscored tracts.
+- **Conversion candidates:** 9,591 gas stations scored (scores up to `70.4`, median `41.9`).
+
+### Siting Model Performance (2022 Snapshot, Unseen-County Evaluation)
+
+| Model | ROC-AUC | PR-AUC | Top-100 Hit Rate | Lift vs. Chance |
+|---|---|---|---|---|
+| Random chance | 0.50 | 0.116 | 11.6% | 1.0x |
+| Charging desert score (2022) | 0.36 | 0.086 | 5.0% | 0.4x |
+| Logistic regression | 0.74 | 0.327 | 67.0% | 5.8x |
+| LightGBM | 0.73 | 0.320 | 68.0% | 5.8x |
+
+- **Operators do not build in charging deserts:** The Charging Desert Score performs **worse than random chance** (`0.36` ROC-AUC, `5%` hit rate in the top 100), confirming that market-driven rollouts avoid underserved tracts.
+- **Gas stations are the strongest predictor:** In feature-importance analysis, existing gas station count in a tract is more than **3x stronger** than the next predictors (existing port density, tract land area, and highway proximity). This empirically supports gas-to-EV conversion as a natural match for where fast charging tends to locate.
+- **Consistent across checks:** Results hold up in the 2020-to-2022 forward backtest (`0.30` to `0.32` PR-AUC) and across robustness checks (filtering out likely station rebuilds within 50 m, using a shorter 2-year window, predicting first-ever chargers, or changing Census vintages).
+
+## Tradeoffs & Limitations
+
+- **Need vs. market behavior (two scores by design):** The ML model predicts where companies *actually* build, not where chargers are *most needed*. Replacing the desert score with the ML model would steer attention toward already-busy corridors and away from underserved communities. Keeping both side by side is what reveals the `equity_gap` and `operator_pattern_gap`.
+- **Simplicity vs. complexity:** Linear logistic regression matched LightGBM (`0.735` vs `0.733` ROC-AUC), and adding map coordinates did not improve accuracy. Straightforward local features (gas stations, existing ports, area, and highway access) explain almost all of the signal.
+- **Static gas station inventory:** California Energy Commission (CEC) gas station data is from ~2018, so closed stations may still appear and newer stations are missing. Top sites should be verified against current imagery.
+- **EV station history limits:** NREL AFDC data only lists stations that still exist today and attaches current port counts to a single open date, so later station expansions slightly inflate historical port counts.
+- **Straight-line distances and missing site constraints:** Distances are straight-line rather than driving routes, and scores do not account for electrical grid capacity, permitting/zoning, or land ownership.
+- **Forward forecast interpretation:** Because California's fast-charger count more than doubled between 2022 and 2026 (`1,309` to `2,912` stations), `forecast_rank` on today's data should be treated as a priority ranking rather than a literal probability.
+
+## Quick Start
 
 **Requirements:** Python 3.11+
 
 ```bash
-# Create and activate a virtual environment
 python -m venv .venv
-.venv\Scripts\activate        # Windows
-# source .venv/bin/activate   # macOS/Linux
-
-# Install dependencies
+.venv\Scripts\activate        # Windows (or: source .venv/bin/activate on macOS/Linux)
 pip install -r requirements.txt
-
-# Configure API access
-copy .env.example .env        # Windows
-# cp .env.example .env        # macOS/Linux
+copy .env.example .env        # Add NREL_API_KEY and CENSUS_API_KEY
 ```
 
-Edit `.env` and add:
-
-- `NREL_API_KEY`: [NREL developer key](https://developer.nlr.gov/signup/) for AFDC EV station data (falls back to the rate-limited `DEMO_KEY`).
-- `CENSUS_API_KEY`: [Census API key](https://api.census.gov/data/key_signup.html) for ACS demographics (required).
-
-## Running the pipeline
-
-Regenerate every output from the same code and data snapshot:
+Run the full pipeline, view the interactive dashboard, or run tests:
 
 ```bash
-python run_pipeline.py                 # fetch fresh data, then run every step
-python run_pipeline.py --skip-fetch    # reuse the latest raw snapshots in data/raw
-python run_pipeline.py --from scoring  # resume from a step
-python run_pipeline.py --list          # list the steps
+python run_pipeline.py --skip-fetch    # Reuse downloaded raw data (omit flag to fetch fresh data)
+streamlit run app/streamlit_app.py     # Launch interactive candidate explorer
+python -m pytest                       # Run unit test suite (synthetic data, no API keys needed)
 ```
 
-Steps: fetch EV / gas / Census / highways → clean stations → tract coverage metrics → desert scores → conversion scores → sensitivity tables → interactive map. Each module can also be run on its own (e.g. `python src/analysis/desert_detection.py`), and notebooks 01–05 walk through the same phases with EDA.
+## Project Structure & Key Outputs
 
-View the results:
+- `src/ingest/` & `src/transform/`: API data pulls (NREL AFDC, CEC gas stations, Census ACS & TIGER roads) and cleaning.
+- `src/analysis/`: Coverage metrics, desert detection, gas station conversion scoring, siting ML (`siting_features.py`, `siting_model.py`), and sensitivity analysis.
+- `notebooks/`: Walkthrough notebooks `01` through `06` covering data prep, scoring, sensitivity, and the siting model.
+- `tests/`: Automated `pytest` suite covering data loading, scoring, sensitivity, no-leakage checks, and model determinism.
+- **Key outputs:**
+  - `outputs/tables/conversion_candidates.csv`: Ranked gas stations with score breakdowns.
+  - `outputs/tables/siting_predictions.csv` & `outputs/tables/siting_model_metrics.csv`: Tract-level siting probabilities, `equity_gap` / `operator_pattern_gap` flags, `forecast_rank`, and evaluation metrics.
+  - `outputs/figures/siting_*.png` & `outputs/models/siting_model.joblib`: Model performance curves, feature-importance plots, and saved LightGBM model.
+  - `outputs/maps/charging_deserts.html` & `outputs/geojson/charging_deserts.geojson`: Interactive map and simplified tract layer (use `data/processed/charging_deserts.parquet` for full-resolution spatial joins).
 
-```bash
-streamlit run app/streamlit_app.py
-```
-
-Run the tests (synthetic data, no network needed):
-
-```bash
-python -m pytest
-```
-
-## Project structure
-
-```
-├── data/
-│   ├── raw/           # Downloaded snapshots (gitignored)
-│   ├── processed/     # Cleaned GeoParquet layers
-│   └── external/      # Tract shapefiles, population-weighted centroids
-├── notebooks/         # Analysis notebooks (Phases 1–5)
-├── src/               # Reusable pipeline modules
-├── tests/             # pytest suite
-├── outputs/           # Maps, GeoJSON, CSV exports
-├── app/               # Streamlit viewer (Phase 5)
-└── run_pipeline.py    # End-to-end runner
-```
-
-## Data sources
-
-| Layer | Source |
-|-------|--------|
-| EV charging stations | [NREL AFDC API](https://developer.nlr.gov/docs/transportation/alt-fuel-stations-v1/) |
-| Gas stations | [CEC Gas Stations (ArcGIS)](https://services.arcgis.com/BLN4oKB0N1YSgvY8/arcgis/rest/services/CA_GasStations/FeatureServer/0) |
-| Demographics | [Census ACS 2024 5-year](https://www.census.gov/data/developers/data-sets/acs-5year.html) |
-| Tract boundaries, highways | [Census TIGER/Line 2024](https://www.census.gov/geographies/mapping-files/time-series/geo/tiger-line-file.html) (tracts, primary roads) |
-| Population-weighted tract centroids | [Census 2020 centers of population](https://www.census.gov/geographies/reference-files/time-series/geo/centers-population.html) |
-
-## Methodology notes
-
-- **EV supply** counts only open (`status_code = E`), public AFDC stations. Planned stations (`P`) are kept separately and drive the planned-infrastructure penalty in conversion scoring.
-- **Tract metrics** use land area (`ALAND`) for densities. Distances and buffers are measured from each tract's population-weighted centroid. All distances are straight-line (EPSG:3310), not drive distance.
-- **Desert score** (0–100) is a weighted sum of four components: gas access, population density, EV gap, and DCFC distance. Each component is a percentile rank across populated tracts. Severity labels are `severe_desert` (≥ 75), `moderate_desert` (50–75) and `adequate` (< 50). Zero-population and water-only tracts are labelled `not_scored`.
-- **Conversion score** (0–100) combines the tract desert score (30 points), distance to the nearest open DCFC (25), population-density percentile plus highway proximity (20), and a flat 15-point site-suitability placeholder. It subtracts up to 10 points for nearby competing gas stations and up to 10 for a planned DCFC within 5 km. The placeholder affects absolute scores but not rankings. The desert score already includes DCFC distance and density, so those factors are partly counted twice by design.
-- **Sensitivity**: each scenario re-scores tracts and candidates from scratch, varying one weight at a time (raw weight ×0.5 to ×2, then renormalized; effective weights are in `sensitivity_scenarios.csv`), equal weights, gas-access buffer, redundancy radius, EV supply metric, and normalization method. A candidate is marked stable if it ranks in the top 20 in at least half the scenarios, or in the top 50 in all of them.
-
-## Status
-
-| Phase | Description | Status |
-|-------|-------------|--------|
-| 0 | Project scaffold | Complete |
-| 1 | Data acquisition | Complete |
-| 2 | EDA and cleaning | Complete |
-| 3 | Charging desert analysis | Complete |
-| 4 | Conversion candidate scoring | Complete |
-| 5 | Sensitivity, viz, delivery | Complete |
-
-## Outputs
-
-| File | Contents |
-|------|----------|
-| `outputs/geojson/charging_deserts.geojson` | Tract desert scores, components and severity (outlines simplified ~50 m for the web) |
-| `data/processed/charging_deserts.parquet` | Same layer at full resolution (EPSG:3310); use this for spatial joins |
-| `outputs/tables/conversion_candidates.csv` | Ranked gas stations with score breakdown and rationale |
-| `outputs/tables/candidate_stability.csv` | Per-scenario ranks and stability flags |
-| `outputs/tables/severity_sensitivity.csv` | Severity counts per scenario |
-| `outputs/maps/charging_deserts.html` | Interactive map |
-
-Rankings are model-based prioritization signals, not site-feasibility determinations.
-
-## Limitations
-
-- CEC gas station data is from around 2018. Stations that have since closed can still appear as candidates, and newer stations are missing. Check top-ranked sites against current imagery or listings.
-- AFDC EV data changes frequently; all outputs should note the snapshot date.
-- Distances are straight-line, which understates real access in mountainous and rural areas.
-- Population-weighted centroids are from the 2020 Census; ACS demographics are 2020–2024 estimates.
-- Spatial scores do not account for zoning, grid capacity, or land ownership.
+*All rankings are analytical prioritization signals, not engineering or site-feasibility determinations.*
